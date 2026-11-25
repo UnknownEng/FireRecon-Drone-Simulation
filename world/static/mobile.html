@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d10">
+<title>VTX Receiver</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+  :root { --bg:#0b0d10; --card:#14181e; --line:#262c35; --txt:#e9edf2; --mut:#8b96a5; --acc:#ff8a3d; --ok:#38c172; --bad:#e3342f; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--txt); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  header b { color: var(--acc); letter-spacing: .05em; }
+  .rx { font-size: 12px; color: var(--mut); font-variant-numeric: tabular-nums; }
+  .screen { position: relative; background: #000; aspect-ratio: 4/3; overflow: hidden; }
+  .screen img { width: 100%; height: 100%; object-fit: contain; display: block; filter: saturate(.85) contrast(1.08) blur(.35px); }
+  .screen canvas { position: absolute; inset: 0; width: 100%; height: 100%; mix-blend-mode: screen; pointer-events: none; }
+  .scan { position: absolute; inset: 0; pointer-events: none; background: repeating-linear-gradient(0deg, rgba(0,0,0,.18) 0 1px, transparent 1px 3px); }
+  .nosig { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; font: 700 20px monospace; color: #ddd; background: #111; }
+  .tabs { display: flex; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 500; }
+  .tabs button { flex: 1; background: none; border: 0; color: var(--mut); padding: 12px 4px; font-size: 14px; border-bottom: 2px solid transparent; }
+  .tabs button.on { color: var(--txt); border-color: var(--acc); }
+  section { display: none; padding: 12px 16px 40px; }
+  section.on { display: block; }
+  .phase { display: flex; justify-content: space-between; align-items: center; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; }
+  .phase b { font-size: 16px; }
+  .kpis { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .kpi { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .kpi small { color: var(--mut); display: block; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+  .kpi b { font-size: 22px; font-variant-numeric: tabular-nums; }
+  .kpi span { color: var(--mut); font-size: 12px; margin-left: 3px; }
+  .kpi.wide { grid-column: 1 / -1; }
+  #map { height: 360px; border-radius: 10px; border: 1px solid var(--line); }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  td { padding: 6px 4px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  td:first-child { color: var(--mut); }
+  td:last-child { text-align: right; }
+  .files a { display: block; color: var(--acc); padding: 6px 0; }
+  .muted { color: var(--mut); font-size: 12px; }
+  .warn { color: #ffcf6b; }
+  .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; color: var(--mut); margin: 8px 0; }
+  .legend i { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 4px; }
+</style>
+</head>
+<body>
+<header><b>5.8G RX &middot; FIRE RECON</b><span class="rx" id="rx">RSSI --</span></header>
+<div class="screen">
+  <img id="feed" alt="VTX video feed">
+  <canvas id="noise" width="180" height="135"></canvas>
+  <div class="scan"></div>
+  <div class="nosig" id="nosig">NO SIGNAL</div>
+</div>
+
+<div class="tabs">
+  <button data-t="live" class="on">Live</button>
+  <button data-t="map">Map</button>
+  <button data-t="report">Report</button>
+</div>
+
+<section id="live" class="on">
+  <div class="phase"><span>Mission phase</span><b id="phase">--</b></div>
+  <div class="kpis">
+    <div class="kpi"><small>Burned area</small><b id="k_area">—</b><span>m²</span></div>
+    <div class="kpi"><small>Perimeter</small><b id="k_per">—</b><span>m</span></div>
+    <div class="kpi"><small>Spread rate (head)</small><b id="k_ros">—</b><span>m/min</span></div>
+    <div class="kpi"><small>Spread direction</small><b id="k_dir">—</b></div>
+    <div class="kpi"><small>Growth</small><b id="k_grow">—</b><span>m²/min</span></div>
+    <div class="kpi"><small>Max temperature</small><b id="k_tmax">—</b><span>°C</span></div>
+    <div class="kpi"><small>Flame length</small><b id="k_flame">—</b><span>m</span></div>
+    <div class="kpi"><small>Intensity</small><b id="k_int">—</b><span>kW/m</span></div>
+    <div class="kpi wide"><small>Fire centroid (GPS)</small><b id="k_cen" style="font-size:17px">—</b></div>
+    <div class="kpi wide"><small>Threat to home / launch point</small><b id="k_threat" style="font-size:16px">—</b></div>
+    <div class="kpi wide"><small>Suppression guidance</small><b id="k_sup" style="font-size:16px">—</b></div>
+  </div>
+  <p class="muted">On real hardware the analog VTX only carries video, so the RPi5 burns these numbers into the OSD.
+     This panel mirrors them; the full data set downloads from the Pi over Wi-Fi after landing.</p>
+</section>
+
+<section id="map">
+  <div id="map"></div>
+  <div class="legend">
+    <span><i style="background:#ff2a2a"></i>Perimeter</span><span><i style="background:#ffa500"></i>Active front</span>
+    <span><i style="background:#ffd400"></i>Projected +30/+60 min</span><span><i style="background:#2fd3ff"></i>Drone track</span>
+  </div>
+  <table id="hot"></table>
+</section>
+
+<section id="report">
+  <div id="rep" class="muted">Report is generated after the drone lands.</div>
+</section>
+
+<script>
+const $ = (id) => document.getElementById(id);
+document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('on', x === b));
+  document.querySelectorAll('section').forEach(s => s.classList.toggle('on', s.id === b.dataset.t));
+  if (b.dataset.t === 'map') setTimeout(() => { map.invalidateSize(); if (window._fitB) map.fitBounds(window._fitB, { padding: [24, 24] }); }, 60);
+});
+
+// ---------- analog video link emulation: snow grows with distance from home (5.8 GHz, ~600 mW, stock antennas)
+let link = 1;
+const nc = $('noise'), nx = nc.getContext('2d'), nimg = nx.createImageData(nc.width, nc.height);
+function noise() {
+  const amt = Math.max(0, 1 - link);
+  const d = nimg.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const v = Math.random() < amt * 0.9 ? Math.random() * 255 : 0;
+    d[i] = d[i + 1] = d[i + 2] = v; d[i + 3] = 255;
+  }
+  nx.putImageData(nimg, 0, 0);
+  nc.style.opacity = Math.min(0.85, amt * 1.4);
+  requestAnimationFrame(noise);
+}
+noise();
+$('feed').src = '/vtx.mjpg';
+$('feed').onerror = () => setTimeout(() => $('feed').src = '/vtx.mjpg?' + Date.now(), 1500);
+
+// ---------- map
+const map = L.map('map', { zoomControl: true }).setView([33.7, 73.02], 16);
+L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+  { maxZoom: 20, maxNativeZoom: 19, attribution: 'Esri, Maxar' }).addTo(map);
+const lay = L.layerGroup().addTo(map);
+const track = L.polyline([], { color: '#2fd3ff', weight: 2 }).addTo(map);
+const droneMk = L.circleMarker([0, 0], { radius: 6, color: '#fff', fillColor: '#2fd3ff', fillOpacity: 1 }).addTo(map);
+let centered = false, homeMk = null, fitted = false;
+
+const fmt = (x, d = 0) => (x === null || x === undefined) ? '—' : (+x).toFixed(d);
+function hav(a, b, c, d) {
+  const R = 6371000, r = Math.PI / 180, x = Math.sin((c - a) * r / 2) ** 2 + Math.cos(a * r) * Math.cos(c * r) * Math.sin((d - b) * r / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(x));
+}
+
+let lastGeoKey = '';
+async function poll() {
+  try {
+    const r = await (await fetch('/api/report', { cache: 'no-store' })).json();
+    const st = r.status || {}, v = r.vehicle || {}, s = st.stats || {};
+    $('phase').textContent = st.phase || '--';
+    // link quality vs distance from home
+    let dist = 0;
+    if (v.connected && v.lat) {
+      if (!homeMk) { homeMk = L.marker([v.lat, v.lon], { title: 'Home' }).addTo(map); window._homeLL = [v.lat, v.lon]; }
+      dist = hav(window._homeLL[0], window._homeLL[1], v.lat, v.lon);
+      link = Math.max(0, Math.min(1, 1.15 - dist / 2500 - Math.random() * 0.06));
+      const rssi = Math.round(-45 - 20 * Math.log10(Math.max(1, dist) / 10));
+      $('rx').textContent = `RSSI ${rssi} dBm  ·  ${fmt(dist)} m`;
+      droneMk.setLatLng([v.lat, v.lon]);
+      if (v.armed) track.addLatLng([v.lat, v.lon]);
+      if (!centered) { map.setView([v.lat, v.lon], 16); centered = true; }
+    }
+    $('nosig').style.display = v.connected ? 'none' : 'flex';
+
+    $('k_area').textContent = fmt(s.area_m2);
+    $('k_per').textContent = fmt(s.perimeter_m);
+    $('k_ros').textContent = s.head_ros_m_per_min == null ? (s.area_m2 ? 'measuring' : '—') : fmt(s.head_ros_m_per_min, 1);
+    $('k_dir').textContent = s.spread_dir_deg == null ? '—' : `${fmt(s.spread_dir_deg)}° ${s.spread_dir}`;
+    $('k_grow').textContent = fmt(s.growth_m2_per_min);
+    $('k_tmax').textContent = fmt(s.max_temp_c);
+    $('k_flame').textContent = fmt(s.flame_length_m, 1);
+    $('k_int').textContent = fmt(s.byram_intensity_kw_m);
+    $('k_cen').textContent = s.centroid ? `${s.centroid[0].toFixed(6)}, ${s.centroid[1].toFixed(6)}` : '—';
+    const th = s.threat_to_home;
+    $('k_threat').textContent = th ? `${fmt(th.distance_m)} m @ ${fmt(th.bearing_deg)}°` + (th.eta_min ? ` · ETA ${fmt(th.eta_min)} min` : ' · not in spread path') : '—';
+    $('k_sup').textContent = s.suppression || '—';
+
+    const geo = st.perimeter;
+    const key = JSON.stringify(s.time_s || 0);
+    if (geo && key !== lastGeoKey) {
+      lastGeoKey = key; lay.clearLayers();
+      for (const p of geo.perimeter || []) lay.addLayer(L.polygon(p, { color: '#ff2a2a', weight: 3, fillOpacity: 0.12 }));
+      if (!fitted && (geo.perimeter || []).length) {
+        const b = L.latLngBounds(geo.perimeter.flat());
+        if (window._homeLL) b.extend(window._homeLL);
+        window._fitB = b;
+        if ($('map').offsetWidth > 0) { map.fitBounds(b, { padding: [24, 24] }); fitted = true; }
+      }
+      for (const p of geo.active || []) lay.addLayer(L.polygon(p, { color: '#ffa500', weight: 1, fillColor: '#ff6a00', fillOpacity: 0.55 }));
+      for (const k in geo.projection || {}) lay.addLayer(L.polygon(geo.projection[k], { color: '#ffd400', weight: 2, dashArray: '6 6', fill: false }));
+      for (const h of s.hotspots || []) lay.addLayer(L.circleMarker([h.lat, h.lon], { radius: 4, color: '#fff', fillColor: '#ff3b00', fillOpacity: 1 }).bindPopup(`${h.temp_c} °C<br>${h.lat}, ${h.lon}`));
+      $('hot').innerHTML = '<tr><td colspan=2><b>Hotspots</b></td></tr>' +
+        (s.hotspots || []).map(h => `<tr><td>${h.lat.toFixed(6)}, ${h.lon.toFixed(6)}</td><td>${fmt(h.temp_c)} °C</td></tr>`).join('');
+    }
+    if (r.report) renderReport(r.report, r.truth);
+  } catch (e) { /* server restarting */ }
+  setTimeout(poll, 1000);
+}
+let reportShown = false;
+function renderReport(rep, truth) {
+  if (reportShown) return; reportShown = true;
+  const s = rep.summary || {};
+  const rows = [
+    ['Result', s.result], ['Fire detected', s.fire_detected ? 'YES' : 'no'],
+    ['First detection', s.first_detection ? `${fmt(s.first_detection.lat, 6)}, ${fmt(s.first_detection.lon, 6)} · ${fmt(s.first_detection.max_temp_c)} °C` : '—'],
+    ['Area', `${fmt(s.area_m2)} m² (${fmt(s.area_ha, 3)} ha)`], ['Perimeter', `${fmt(s.perimeter_m)} m`],
+    ['Head rate of spread', `${fmt(s.head_ros_m_per_min, 2)} m/min`], ['Backing rate', `${fmt(s.back_ros_m_per_min, 2)} m/min`],
+    ['Spread direction', s.spread_dir_deg == null ? '—' : `${fmt(s.spread_dir_deg)}° ${s.spread_dir}`],
+    ['Growth', `${fmt(s.growth_m2_per_min)} m²/min`], ['Max temp', `${fmt(s.max_temp_c)} °C`], ['FRP', `${fmt(s.frp_mw, 2)} MW`],
+    ['Fireline intensity', `${fmt(s.byram_intensity_kw_m)} kW/m`], ['Flame length', `${fmt(s.flame_length_m, 1)} m`],
+    ['Suppression', s.suppression || '—'], ['Hotspots logged', (s.hotspots || []).length],
+    ['Mission', `${s.mission_start || '?'} → ${s.mission_end || '?'}`], ['Battery at landing', `${s.battery_end_pct}%`],
+  ];
+  let html = '<table>' + rows.map(r => `<tr><td>${r[0]}</td><td>${r[1] ?? '—'}</td></tr>`).join('') + '</table>';
+  if (truth) {
+    html += `<h4 class="warn">Simulator ground truth (accuracy check)</h4><table>
+      <tr><td>True burned area</td><td>${fmt(truth.area_m2)} m²</td></tr>
+      <tr><td>True head ROS</td><td>${fmt(truth.head_ros_m_per_min, 2)} m/min</td></tr>
+      <tr><td>True spread dir</td><td>${fmt(truth.spread_direction_deg)}°</td></tr></table>`;
+  }
+  if (s.files) {
+    const f = s.files;
+    html += `<h4>Saved on Pi SD card</h4><div class="files">
+      <a href="${f}report.json" target="_blank">report.json</a><a href="${f}fire.kml" download>fire.kml (Google Earth)</a>
+      <a href="${f}fire.geojson" download>fire.geojson (GIS)</a><a href="${f}timeseries.csv" download>timeseries.csv</a>
+      <a href="${f}flight_track.csv" download>flight_track.csv</a><a href="${f}fused_thermal_map.png" target="_blank">fused_thermal_map.png</a>
+      <a href="${f}snapshots/" target="_blank">snapshots/</a></div>`;
+  }
+  $('rep').innerHTML = html; $('rep').classList.remove('muted');
+}
+poll();
+</script>
+</body>
+</html>

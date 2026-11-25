@@ -1,0 +1,10 @@
+aiohttp==3.14.5
+imageio-ffmpeg==0.8.1
+numpy==2.5.5
+opencv-python==5.1.0.95
+pillow==13.0.0
+pymavlink==2.4.50
+
+# On the Raspberry Pi 5 only (real hardware, not needed for the simulation):
+#   sudo apt install python3-opencv python3-picamera2
+#   pip install adafruit-circuitpython-mlx90640   # only if you use an MLX90640 instead of a UVC thermal camera

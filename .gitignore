@@ -1,0 +1,35 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# ArduPilot SITL binaries and runtime files (download with: python tools/get_sitl.py)
+sitl/*.elf
+sitl/*.dll
+sitl/*.exe
+sitl/eeprom.bin
+sitl/logs/
+sitl/terrain/
+sitl/*.txt
+
+# Cached map data (downloaded automatically on first run)
+/data/
+
+# Generated at run time
+/logs/
+/recordings/
+/missions/
+/videos/
+unreal/*.log
+
+# OS / editor
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+
+# Local secrets: keep real keys out of git (config.json in the repo has empty keys)
+config.local.json
+*.env

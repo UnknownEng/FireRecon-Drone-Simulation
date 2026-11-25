@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fire Recon Drone Sim</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/cesium@1.123.0/Build/Cesium/Widgets/widgets.css">
+<script src="https://cdn.jsdelivr.net/npm/cesium@1.123.0/Build/Cesium/Cesium.js"></script>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="world"></div>
+
+<div id="top" class="panel">
+  <div class="title">FIRE-RECON SIM <span id="link" class="pill bad">SITL offline</span></div>
+  <div class="row">
+    <span>Phase <b id="phase">--</b></span>
+    <span>Mode <b id="mode">--</b></span>
+    <span id="armed" class="pill">DISARMED</span>
+  </div>
+  <div class="grid4">
+    <div><small>ALT AGL</small><b id="alt">0</b>m</div>
+    <div><small>GND SPD</small><b id="gs">0</b>m/s</div>
+    <div><small>HDG</small><b id="hdg">0</b>&deg;</div>
+    <div><small>BATT</small><b id="batt">--</b>%</div>
+  </div>
+  <div class="views">
+    <button data-view="chase" class="on">Chase</button>
+    <button data-view="fpv">Pi-cam FPV</button>
+    <button data-view="fire">Fire</button>
+    <button data-view="free">Free</button>
+  </div>
+  <div class="views">
+    <button id="tShadows" class="on">Shadows</button>
+    <button id="tOverlay" class="on">Analysis overlay</button>
+    <button id="tVtx" class="on">VTX monitor</button>
+  </div>
+  <div id="tilesNote" class="note"></div>
+</div>
+
+<div id="stats" class="panel">
+  <div class="title">FIRE ANALYSIS <small>(RPi5 measured | sim truth)</small></div>
+  <table id="statTable"></table>
+  <div class="title" style="margin-top:8px">BRAIN LOG</div>
+  <pre id="log"></pre>
+</div>
+
+<div id="fpvWrap" class="panel">
+  <div class="cap">Pi Camera (rendered from drone pose &rarr; sent to RPi5)</div>
+  <div id="fpv"></div>
+</div>
+<div id="vtxWrap" class="panel">
+  <div class="cap">VTX output (what your phone receives) &mdash; <a href="/mobile" target="_blank">open phone view</a></div>
+  <img id="vtx" alt="VTX feed">
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+* text=auto
+*.py text eol=lf
+*.md text eol=lf
+
+# Large media lives in Git LFS
+*.mp4 filter=lfs diff=lfs merge=lfs -text
+*.gif binary
+*.glb binary
+*.jpg binary
+*.png binary
