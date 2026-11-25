@@ -133,7 +133,7 @@ def register_startup_script(project: Path, script: Path):
     print("[ok] registered start-up script in", ini.name)
 
 
-FLUID_LOOK = {"FIRESIM_FLUID_GAIN": "4", "FIRESIM_FLUID_ALBEDO": "0.28,0.25,0.22", "FIRESIM_FLUID_EXTINCTION": "2"}
+FLUID_LOOK = {"FIRESIM_FLUID_GAIN": "1.5", "FIRESIM_FLUID_ALBEDO": "0.17,0.15,0.13", "FIRESIM_FLUID_EXTINCTION": "0.6"}
 # Heterogeneous volumes (the fluid sims) stop ray-marching 300 m from the camera by default; the drone views the
 # fire from up to ~800 m.
 RENDER_CVARS = {"r.HeterogeneousVolumes.MaxTraceDistance": "300000",
@@ -216,7 +216,8 @@ def main():
     enable_plugins(project, have)
     install_fluid_look(project, Path(exe))
 
-    sess = Path(a.session) if a.session else sorted(p for p in (ROOT / "recordings").glob("2*") if (p / "fire.jsonl").exists())[-1]
+    # absolute: Unreal runs from its own working directory, so a relative session path would not resolve there
+    sess = Path(a.session).resolve() if a.session else sorted(p for p in (ROOT / "recordings").glob("2*") if (p / "fire.jsonl").exists())[-1]
     if not (sess / "unreal_mission.json").exists():
         from tools.export_unreal import main as export
         export(sess)

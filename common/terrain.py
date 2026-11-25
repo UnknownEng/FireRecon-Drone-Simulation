@@ -41,6 +41,29 @@ class TerrainGrid:
             x, y = x.reshape(1, -1), y.reshape(1, -1)
         return cv2.remap(self.u, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).reshape(shp)
 
+    def march(self, cam_enu, rays, max_range=2000.0, step=4.0):
+        """Exact ray / terrain intersection by ray marching + bisection (robust for shallow, grazing rays where
+        the fixed-point iteration below can land far too short). rays: (N, 3). Returns (e, n, u, valid, range)."""
+        cam = np.asarray(cam_enu, float)
+        rays = np.asarray(rays, float).reshape(-1, 3)
+        ts = np.arange(0.0, max_range + step, step)
+        pe = cam[0] + rays[:, None, 0] * ts
+        pn = cam[1] + rays[:, None, 1] * ts
+        pu = cam[2] + rays[:, None, 2] * ts
+        below = pu <= self.height(pe, pn)
+        hit = below.any(axis=1)
+        k = np.where(hit, below.argmax(axis=1), len(ts) - 1)
+        lo, hi = ts[np.maximum(k - 1, 0)], ts[k]
+        for _ in range(12):
+            mid = 0.5 * (lo + hi)
+            e = cam[0] + rays[:, 0] * mid
+            n = cam[1] + rays[:, 1] * mid
+            under = cam[2] + rays[:, 2] * mid <= self.height(e, n)
+            hi, lo = np.where(under, mid, hi), np.where(under, lo, mid)
+        t = 0.5 * (lo + hi)
+        e, n = cam[0] + rays[:, 0] * t, cam[1] + rays[:, 1] * t
+        return e, n, self.height(e, n), hit & (k > 0), t
+
     def intersect(self, cam_enu, rays, max_range=3000.0, iters=6):
         """Ray / terrain intersection by fixed-point iteration (fine for gentle terrain).
         Returns (e, n, u, valid, range)."""

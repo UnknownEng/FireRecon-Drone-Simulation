@@ -25,3 +25,6 @@ SERVO9_FUNCTION 7
 SIM_WIND_SPD 4.5
 SIM_WIND_DIR 225
 SIM_WIND_TURB 1
+# real terrain: 30 m grid served by the world simulator from the free DEM (SIM_TERRAIN=1 uses it for the ground)
+TERRAIN_ENABLE 1
+TERRAIN_SPACING 30

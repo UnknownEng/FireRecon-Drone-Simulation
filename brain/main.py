@@ -48,6 +48,7 @@ class Brain:
         self.stats = None
         self.geo = None
         self.fire_ll = None
+        self.fire_fix_range = 1e9
         self.detection = None
         self.last_temp = None
         self.last_rgb = None
@@ -91,6 +92,24 @@ class Brain:
         except Exception:
             pass
 
+    def ground_rel(self, lat, lon):
+        """DEM ground height relative to home (m), 0 without a DEM."""
+        if self.mapper is None or self.mapper.terrain is None:
+            return 0.0
+        e, n = self.frame.to_enu(lat, lon)
+        return float(self.mapper.terrain.height(np.array([float(e)]), np.array([float(n)]))[0])
+
+    def set_gimbal(self, pitch):
+        """Tilt the camera: command the servo mount on the flight controller (MAVLink mount control)."""
+        pitch = float(max(-90.0, min(10.0, pitch)))
+        if abs(pitch - getattr(self, "_gimbal_sent", 1e9)) > 0.5 or time.time() - getattr(self, "_gimbal_t", 0) > 2:
+            try:
+                self.fc.gimbal_pitch(pitch)
+            except Exception:
+                pass
+            self._gimbal_sent, self._gimbal_t = pitch, time.time()
+        self.gimbal = pitch
+
     def home_dist(self):
         h = self.fc.t["home"]
         if not h:
@@ -108,6 +127,8 @@ class Brain:
                 tel = dict(self.fc.t)
                 gimbal = self.gimbal
                 temp = self.thermal.read(gimbal)
+                if temp is not None:   # georeference with the pose at the frame's capture time
+                    tel = self.fc.pose_at(getattr(self.thermal, "last_time", None))
                 rgb = self.rgb.read() if self.rgb else None
                 self.last_temp, self.last_rgb = temp, rgb
                 airborne = tel["armed"] and tel["rel_alt"] > 3
@@ -120,8 +141,17 @@ class Brain:
                         self.detection = {"lat": ll[0] if ll else None, "lon": ll[1] if ll else None,
                                           "pixels": npx, "max_temp_c": round(tmax, 0),
                                           "rgb_confirm": rgb_px > 40, "t": time.time()}
+                        fix = getattr(self.mapper, "last_fix", {}) if ll else {}
+                        if ll and self.fire_ll is not None and self.phase != "SURVEY" \
+                                and fix.get("range_m", 1e9) < 0.8 * self.fire_fix_range:
+                            # closer, steeper sightings locate the fire better: keep refining while approaching
+                            moved = haversine_m(*self.fire_ll, *ll)
+                            self.fire_ll, self.fire_fix_range = ll, fix["range_m"]
+                            if moved > 15:
+                                self.log(f"fire position refined by {moved:.0f} m (range {fix['range_m']:.0f} m)")
                         if self.fire_ll is None and ll:
                             self.fire_ll = ll
+                            self.fire_fix_range = fix.get("range_m", 1e9)
                             self.alert = "FIRE DETECTED"
                             self.log(f"FIRE DETECTED  {ll[0]:.6f},{ll[1]:.6f}  Tmax {tmax:.0f}C  "
                                      f"RGB confirm: {'YES' if rgb_px > 40 else 'no'}")
@@ -129,7 +159,7 @@ class Brain:
                             self.rec.snapshot("detection_thermal", thermal_vis(temp, thr, 512, 384)[0])
                             if rgb is not None:
                                 self.rec.snapshot("detection_rgb", rgb)
-                    if self.phase in ("TRANSIT", "SEARCH", "SURVEY"):
+                    if self.phase == "SURVEY":   # map only from the survey orbit (approach views are shallow / uncalibrated)
                         self.mapper.ingest(temp, tel, gimbal)
                     if time.time() - last_an > 3 and self.phase in ("SURVEY",):
                         res = self.mapper.analyse()
@@ -220,6 +250,8 @@ class Brain:
                 if lap_done >= laps:
                     return True
             dist_c = math.hypot(float(e - ce), float(n - cn))
+            dh = self.ground_rel(clat, clon)                 # fire ground vs home
+            alt_cmd = alt + dh                                # hold the survey height above the fire's ground
             lead = min(0.6, speed * 2.0 / R)
             pt = phi + lead
             te, tn = ce + R * math.cos(pt), cn + R * math.sin(pt)
@@ -230,8 +262,8 @@ class Brain:
             else:
                 vel = (vn, ve)
             yaw = math.degrees(math.atan2(float(ce - e), float(cn - n))) % 360
-            self.fc.goto(float(tlat), float(tlon), alt, yaw, vel)
-            self.gimbal = -math.degrees(math.atan2(alt, max(dist_c, 10)))
+            self.fc.goto(float(tlat), float(tlon), alt_cmd, yaw, vel)
+            self.set_gimbal(-math.degrees(math.atan2(self.fc.t["rel_alt"] - dh, max(dist_c, 10))))
             if self.battery_low():
                 return False
             time.sleep(0.25)
@@ -258,8 +290,9 @@ class Brain:
         try:  # DEM for the operating area (on the real Pi: pre-cached before the flight)
             from common.terrain import TerrainGrid
             re_, rn_ = self.frame.to_enu(rep["lat"], rep["lon"])
-            terrain = TerrainGrid.from_dem(self.frame, (float(re_) / 2, float(rn_) / 2), 4000.0, 4.0)
-            self.log("terrain model loaded (DEM)")
+            # SRTM-class 30 m DEM, as you would pre-load on the Pi's SD card
+            terrain = TerrainGrid.from_dem(self.frame, (float(re_) / 2, float(rn_) / 2), 4000.0, 30.0)
+            self.log("terrain model loaded (30 m DEM)")
         except Exception as e:
             self.log(f"no DEM ({e}) -> flat-ground georeferencing")
         self.mapper = FireMapper(self.frame, (rep["lat"], rep["lon"]), self.cams["thermal"],
@@ -284,17 +317,23 @@ class Brain:
 
         # ---- transit to the reported location, looking ahead/down for the fire
         self.set_phase("TRANSIT")
-        self.gimbal = -30.0
+        self.set_gimbal(-30.0)
+        # clear the highest ground along the route (DEM) by the cruise height
+        path_dh = max(self.ground_rel(home[0] + (rep["lat"] - home[0]) * k / 20, home[1] + (rep["lon"] - home[1]) * k / 20)
+                      for k in range(21))
+        cruise_alt = self.mc["cruise_alt_m"] + max(0.0, path_dh)
         self.fc.set_speed(self.mc["cruise_speed_ms"])
 
         def near_fire(_d):
             if self.fire_ll:
                 df = haversine_m(self.fc.t["lat"], self.fc.t["lon"], *self.fire_ll)
-                self.gimbal = -max(20.0, min(70.0, math.degrees(math.atan2(self.fc.t["rel_alt"], max(df, 1)))))
-                return df < self.mc["survey_min_radius_m"] + 30
+                hf = self.fc.t["rel_alt"] - self.ground_rel(*self.fire_ll)
+                self.set_gimbal(-max(20.0, min(70.0, math.degrees(math.atan2(hf, max(df, 1))))))
+                # start the survey only on a confirmed (close, steep) fix of the fire position
+                return df < self.mc["survey_min_radius_m"] + 30 and self.fire_fix_range < 400
             return False
 
-        ok = self.fly_to(rep["lat"], rep["lon"], self.mc["cruise_alt_m"], 15, on_tick=near_fire)
+        ok = self.fly_to(rep["lat"], rep["lon"], cruise_alt, 15, on_tick=near_fire)
         if not ok and not self.fire_ll:
             self.return_home("transit aborted")
             return
@@ -343,7 +382,7 @@ class Brain:
     def return_home(self, why):
         self.log(f"returning home: {why}")
         self.set_phase("RTL")
-        self.gimbal = -20.0
+        self.set_gimbal(-20.0)
         self.fc.set_mode("RTL")
         while self.fc.t["armed"]:
             if self.fc.t["mode"] == "LAND" and self.phase != "LANDING":

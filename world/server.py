@@ -40,6 +40,38 @@ FRAME = LocalFrame(HOME["lat"], HOME["lon"], HOME["alt_amsl"])
 STATIC = Path(__file__).parent / "static"
 
 
+class TerrainServer:
+    """Answers ArduPilot's TERRAIN_REQUEST with heights from the free DEM (like a GCS does).
+
+    With the data, SITL's physics uses the real ground (SIM_TERRAIN=1): the simulated drone can no
+    longer fly 'through' hills, and AP_Terrain on the vehicle knows the terrain like the real H743 would."""
+
+    LOC_SCALE = 0.011131884502145034   # metres per 1e-7 degree of latitude (ArduPilot Location)
+
+    def __init__(self, home, radius_m=7000.0, z=13):
+        from common.geodata import Elevation
+        d_lat = radius_m / 111320.0
+        d_lon = d_lat / math.cos(math.radians(home["lat"]))
+        self.elev = Elevation(home["lat"] - d_lat, home["lon"] - d_lon, home["lat"] + d_lat, home["lon"] + d_lon, z=z)
+        self.sent = 0
+
+    def heights(self, lat_e7, lon_e7, spacing, gridbit):
+        ix, iy = (gridbit // 8) * 4, (gridbit % 8) * 4
+        xs, ys = np.meshgrid(np.arange(4) + ix, np.arange(4) + iy, indexing="ij")   # x = north, y = east
+        north, east = xs * spacing, ys * spacing
+        lat = (lat_e7 + north / self.LOC_SCALE) * 1e-7
+        lon = (lon_e7 + east / self.LOC_SCALE / np.cos(np.radians(lat))) * 1e-7
+        h = self.elev(lat.ravel(), lon.ravel())
+        return [int(round(float(v))) for v in np.ravel(h)]
+
+    def handle(self, m, msg):
+        for gridbit in range(56):
+            if msg.mask & (1 << gridbit):
+                m.mav.terrain_data_send(msg.lat, msg.lon, msg.grid_spacing, gridbit,
+                                        self.heights(msg.lat, msg.lon, msg.grid_spacing, gridbit))
+                self.sent += 1
+
+
 class Vehicle:
     """True vehicle state from SITL (SIMSTATE = ground truth, GLOBAL_POSITION_INT = EKF)."""
 
@@ -49,6 +81,7 @@ class Vehicle:
                       roll=0.0, pitch=0.0, yaw=HOME["heading"], gs=0.0, vz=0.0,
                       mode="--", armed=False, batt_pct=100, volt=0.0, connected=False,
                       gps_fix=0, sats=0, msgs=[])
+        self.terrain = None
 
     def run(self, url):
         while True:
@@ -79,6 +112,21 @@ class Vehicle:
 
     def _handle(self, m, msg):
         t = msg.get_type()
+        if t == "TERRAIN_REQUEST":
+            if self.terrain is None:
+                try:
+                    self.terrain = TerrainServer(HOME)
+                except Exception as e:
+                    print(f"[world] terrain server unavailable: {e}")
+                    self.terrain = False
+            if self.terrain:
+                self.terrain.handle(m, msg)
+            return
+        if t == "TERRAIN_REPORT":
+            with self.lock:
+                self.s["terrain"] = {"pending": msg.pending, "loaded": msg.loaded,
+                                     "terrain_h": round(msg.terrain_height, 1), "agl": round(msg.current_height, 1)}
+            return
         with self.lock:
             s = self.s
             if t == "SIMSTATE":
@@ -252,13 +300,15 @@ async def sim_thermal(request):
     """Sim-only camera driver: render the thermal sensor from the TRUE vehicle pose."""
     g = float(request.query.get("gimbal", "-45"))
     v = W.vehicle.snapshot()
+    t_state = W.vehicle.s.get("_simstate", time.time())     # when this true vehicle state was measured
     e, n, u = FRAME.to_enu(v["lat"], v["lon"], v["alt"])
     def render():
         with W.fire_lock:
-            return W.thermal.render((float(e), float(n), float(u)), v["yaw"], g)
+            # tilt-only servo gimbal: vehicle roll is NOT stabilised, pitch is (with servo lag)
+            return W.thermal.render((float(e), float(n), float(u)), v["yaw"], g, roll=v["roll"], pitch=v["pitch"])
     img = await asyncio.to_thread(render)
     return web.Response(body=img.astype(np.float16).tobytes(), content_type="application/octet-stream",
-                        headers={"X-Shape": f"{img.shape[0]},{img.shape[1]}", "X-Time": str(time.time())})
+                        headers={"X-Shape": f"{img.shape[0]},{img.shape[1]}", "X-Time": str(t_state)})
 
 
 async def sim_rgb(_):

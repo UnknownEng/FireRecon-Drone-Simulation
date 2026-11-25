@@ -14,8 +14,8 @@ offline **Unreal Engine 5** render built entirely from free map data.
 
 | Video | Length | |
 |---|---|---|
-| [Full mission: Unreal Engine 5 render](media/videos/fire_recon_mission_unreal_engine.mp4) | 3:46 | 5,983 frames, Lumen lighting, NiagaraFluids fire/smoke, real terrain, imagery, buildings, trees |
-| [Same mission: live CesiumJS view](media/videos/fire_recon_mission_cesium_browser.mp4) | 3:46 | Real-time renderer used while the simulation runs |
+| [Full mission: Unreal Engine 5 render](media/videos/fire_recon_mission_unreal_engine.mp4) | 2:29 | 3,673 rendered frames, Lumen lighting, flame cards + NiagaraFluids smoke, real terrain, imagery, buildings, trees |
+| [Same mission: live CesiumJS view](media/videos/fire_recon_mission_cesium_browser.mp4) | 2:28 | Real-time renderer used while the simulation runs |
 
 Both videos show the telemetry, the Pi's live fire analysis next to the simulator's ground truth, the VTX
 picture-in-picture (OSD + thermal), the final report and the phone screens.
@@ -60,29 +60,66 @@ picture-in-picture (OSD + thermal), the final report and the phone screens.
 
 | Output | Method |
 |---|---|
-| Fire perimeter (GPS polygon) | Each thermal pixel is ray-cast to the terrain using EKF position, yaw and gimbal angle, fused into a 1.5 m georeferenced grid, outer contour extracted |
-| Active flame front, hotspots | Latest temperature per cell above 150 °C, local maxima |
-| Area, perimeter length | Polygon geometry in a local ENU frame |
-| Rate of spread (head and backing) and direction | Perimeter distance per 10° bearing tracked over time with a linear fit, starting after lap 1 |
+| Georeferencing | Each thermal pixel is ray-cast onto a 30 m DEM (SRTM-class, pre-loaded on the Pi) from the EKF position, yaw, roll and gimbal tilt |
+| Online calibration | Every frame's hot pixels are registered to the recently observed flame front: a camera tilt (boresight) correction and a world-frame offset (GNSS drift) are learnt in flight |
+| Fire perimeter (GPS polygon) | Cells seen hot in several frames; edge at half maximum between background and the local flame temperature (no mixed-pixel halo, saturation-aware); the cooled interior enclosed by the flame ring, plus the warm burn scar where the ring is open |
+| Active flame front, hotspots | Cells above 150 °C in the last seconds; local maxima |
+| Area, perimeter length, centroid | Polygon geometry (area-weighted centroid) in a local ENU frame |
+| Rate of spread (head and backing) and direction | Extent of the burned area per 10° direction tracked over time (robust Theil–Sen slope), from the end of lap 1; head = fastest direction |
 | Growth rate, fire radiative power | Area slope; Stefan–Boltzmann on the hot pixels |
-| Fireline intensity, flame length, suppression guidance | Byram: I = H·w·R, L = 0.0775·I^0.46 |
+| Fireline intensity, flame length, suppression guidance | Byram: I = HPA·R, L = 0.0775·I^0.46 |
 | Projected perimeter +30 / +60 min | Each vertex advanced by the rate of spread for its bearing |
 | Threat to home | Distance, bearing and ETA of the head fire |
 
-Sample output from the recorded mission is in [`examples/sample_mission`](examples/sample_mission):
+Shutter (FFC) freezes of the camera are detected and skipped.
 
-| Measured by the drone | | Simulator truth |
+### How accurate is it?
+
+[`tools/evaluate.py`](tools/evaluate.py) flies the survey over **10 different fires** (ignition points, winds, gusts,
+dryness) with every camera and navigation error switched on and compares the brain with the simulator truth.
+Full table and overlays: [`docs/evaluation`](docs/evaluation/README.md).
+
+| | Brain v1 (same errors) | Now (10 fires) |
 |---|---|---|
-| Burned area | 26,910 m² (2.69 ha) | 31,725 m² |
-| Head rate of spread | 8.1 m/min | 13.1 m/min |
-| Spread direction | 20° NNE | 45° |
-| Perimeter | 710 m | |
-| Fireline intensity / flame length | 1,449 kW/m / 2.2 m | |
+| Burned area, mean error | +182 % | **7 %** |
+| Perimeter overlap (IoU) | 0.35 | **0.78** |
+| Fire centroid | 111 m off | **5.7 m** |
+| Head rate of spread, mean error | -94 % | **24 %** |
+| Head direction, median error | 120° | **30°** |
+
+Sample output from the recorded SITL mission (ArduPilot flight in gusty 4.5 m/s wind) is in
+[`examples/sample_mission`](examples/sample_mission). Truth is taken at the end of the survey:
+
+| | Measured by the drone | Simulator truth |
+|---|---|---|
+| Burned area | 15,172 m² (1.52 ha) | 12,366 m² |
+| Perimeter | 824 m | 682 m |
+| Head rate of spread | 7.8 m/min | 8.9 m/min |
+| Spread direction | 60° ENE | 70° |
+| Fire centroid | 33.70152 N, 73.02503 E | 2 m away |
+| Fireline intensity / flame length | 454 kW/m / 1.3 m | 306 kW/m (model) |
+
+In the full ArduPilot flight the area comes out ~20 % high (the gusty attitude adds a little edge blur that the
+fast evaluation doesn't have); rate of spread, direction and position are close.
 
 <p align="center">
   <img src="media/images/mission_report.jpg" width="49%" alt="Mission report">
   <img src="media/images/phone_screens.jpg" width="49%" alt="Phone screens">
 </p>
+
+## How realistic is the simulation?
+
+| Part | Model |
+|---|---|
+| Flight | Real ArduCopter firmware (SITL) with wind and turbulence. The world serves the DEM to ArduPilot over MAVLink (`TERRAIN_REQUEST` / `TERRAIN_DATA`, like a ground station), so the simulated ground follows the real hills (`SIM_TERRAIN`) |
+| Fire spread | Rothermel (1972) surface spread with standard Anderson fuel models picked from the real land cover (open pine with grass understory, pine litter, grass, dry grass; roads and buildings don't burn), fuel moisture, wind adjustment factors, terrain slope from the DEM, wind and slope combined as vectors, Anderson (1983) fire ellipse, gusty wind, minimum-travel-time spread on a 16-neighbour grid. Checked against the published Anderson fuel-model table (within 4 % for six models) |
+| Fire heat | Flaming temperature from Byram intensity, flame residence + front crossing time, smouldering of heavy fuel, cooling ash that stays warmer than the ground in the sun; a smoke plume carried downwind |
+| Thermal camera | InfiRay P2 Pro geometry and 600 °C saturation; tilt-servo lag and rate limit, mounting / boresight error, unstabilised roll, vibration, radiometric gain / offset error and drift, vignetting, fixed-pattern + temporal noise, shutter (FFC) freezes, smoke extinction and emission, atmosphere |
+| Navigation seen by the brain | ArduPilot's own EKF estimate (not the truth); the Pi has only a 30 m DEM while the world uses 4 m |
+
+`tools/fire_check.py` runs the fire model alone; `python -m pytest` runs the tests (Rothermel against the
+Anderson table, fire behaviour with wind / slope / firebreaks, terrain ray casting, the brain's mapping and
+calibration on a simulated survey, pose interpolation).
 
 ## Quick start (Windows)
 
@@ -96,6 +133,8 @@ python -m venv .venv
 .venv\Scripts\python.exe tools\get_sitl.py      # ArduCopter SITL (~18 MB) from firmware.ardupilot.org
 .venv\Scripts\python.exe run_sim.py
 ```
+
+Tests: `.venv\Scripts\python.exe -m pip install -r requirements-dev.txt` then `.venv\Scripts\python.exe -m pytest`.
 
 Two browser tabs open: the 3D world and the phone (VTX) view. About 20 s later the brain starts the mission.
 Map data (terrain, imagery, buildings) is downloaded on the first run and cached in `data/`. No API keys are needed.
@@ -119,8 +158,9 @@ On Linux/WSL, build SITL from the ArduPilot source (`./waf configure --board sit
 
 `tools/unreal_render.py` re-renders the recorded mission offline in UE 5 with Movie Render Queue. The world is
 built from free data by `tools/export_unreal_world.py` (AWS Terrain Tiles, Esri World Imagery, OpenStreetMap
-buildings, ~10,000 trees placed on the imagery's canopy); fire and smoke are NiagaraFluids volumetric sims switched
-on and off per 30 m cell from the fire timeline. Runs on a laptop GPU (MX450): about 6 h for the full mission.
+buildings, ~10,000 trees placed on the imagery's canopy). Flames are glowing, flickering flame cards along the burning
+front (sized from the fire model's intensity, lifted into the crowns where trees torch); smoke is NiagaraFluids volumetric sims per 30 m cell. Runs on a laptop
+GPU (MX450): about 2 hours for the full mission (~2 s per frame).
 Setup and details: [`unreal/README.md`](unreal/README.md).
 
 <p align="center"><img src="media/images/video_overview.jpg" width="90%" alt="Frames from the Unreal Engine render"></p>
@@ -139,12 +179,14 @@ Setup and details: [`unreal/README.md`](unreal/README.md).
 
 | Path | Contents |
 |---|---|
-| `brain/` | Raspberry Pi 5 companion: mission state machine (`main.py`), MAVLink (`mav.py`), cameras, fire mapping and spread analysis (`fire_map.py`), OSD, report writer |
-| `world/` | Simulated world: wildfire model, radiometric thermal renderer, MAVLink truth monitor, HTTP/WebSocket server, CesiumJS 3D view and phone page (`static/`) |
-| `common/` | Geodesy, free terrain/imagery/OSM data access, terrain sampling |
-| `tools/` | Mission recorder, video maker, phone screenshots, Unreal export and render driver, SITL downloader |
+| `brain/` | Raspberry Pi 5 companion: mission state machine (`main.py`), MAVLink + frame-time pose interpolation (`mav.py`), cameras, fire mapping, in-flight calibration and spread analysis (`fire_map.py`), OSD, report writer |
+| `world/` | Simulated world: Rothermel spread (`rothermel.py`) and wildfire model (`fire_model.py`), thermal camera with its error model (`thermal_render.py`), terrain server for SITL + MAVLink truth monitor + HTTP/WebSocket server (`server.py`), CesiumJS 3D view and phone page (`static/`) |
+| `common/` | Geodesy, free terrain / imagery / OSM data access, terrain sampling and ray casting, spread-direction helpers |
+| `tools/` | Mission recorder, video maker, phone screenshots, accuracy evaluation (`evaluate.py`), fire-model check, Unreal export / render driver, flame mesh, SITL downloader |
 | `unreal/` | Script that runs inside Unreal Editor (scene, sequence, fire, render), fluid material setup, drone model |
 | `sitl/` | ArduCopter parameter files (`copter.parm`, `fire_drone.parm`); binaries come from `tools/get_sitl.py` |
+| `tests/` | pytest suite |
+| `docs/evaluation/` | Accuracy evaluation over 10 fire scenarios (table + overlays) |
 | `examples/sample_mission/` | Report files from the recorded mission |
 | `media/` | Videos (Git LFS) and README images |
 | `run_sim.py` | One-click launcher: SITL + world + brain |
@@ -174,12 +216,15 @@ regulations.
 
 ## Limitations
 
-* The fire model is a calibrated cellular automaton (Rothermel/Anderson-style wind ellipse), not FARSITE.
-* ArduPilot SITL flies over flat ground at home altitude; the world and the brain use the real DEM, so keep cruise
-  altitude well above nearby hills.
-* The live 3D view uses CesiumJS with procedural trees and particle fire so it runs on a 2 GB GPU. In the Unreal
-  render the fire reads more like a bright smoke column than distinct flames.
-
+* The fire model is Rothermel surface spread on a grid: no crown fire, no spotting, no fire-atmosphere coupling
+  (FARSITE / FlamMap territory). Fuel types come from a simple colour classification of satellite imagery.
+* The tilt calibration learned in flight removes most but not all of a camera mounting error; a pre-flight boresight
+  calibration is still worth doing on the real drone. A compass yaw error isn't observable from a circular orbit (it
+  only rotates the map slightly about the fire).
+* Rate of spread is measured over the 2-4 minutes after the first lap; slow fires move only a few metres in that time,
+  so expect +-25 % (see the evaluation). Longer surveys measure it better.
+* Not flown on hardware yet: the real-hardware drivers (UVC thermal, picamera2, VTX output) are written but untested.
+* The Unreal flames are flame cards (emissive, animated); close up they look like what they are.
 ## Data sources and credits
 
 AWS Terrain Tiles (elevation), Esri World Imagery, © OpenStreetMap contributors (buildings), ArduPilot

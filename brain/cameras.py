@@ -13,10 +13,12 @@ class SimThermal:
 
     def __init__(self, base_url):
         self.base = base_url.rstrip("/")
+        self.last_time = None     # capture time of the last frame (for pose interpolation)
 
     def read(self, gimbal_pitch):
         with urllib.request.urlopen(f"{self.base}/sim/thermal?gimbal={gimbal_pitch:.1f}", timeout=3) as r:
             h, w = map(int, r.headers["X-Shape"].split(","))
+            self.last_time = float(r.headers.get("X-Time", time.time()))
             return np.frombuffer(r.read(), np.float16).reshape(h, w).astype(np.float32)
 
 
@@ -47,9 +49,11 @@ class UVCThermal:
     def __init__(self, dev=0):
         self.cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
         self.cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
+        self.last_time = None
 
     def read(self, gimbal_pitch=None):
         ok, frame = self.cap.read()
+        self.last_time = time.time() - 0.03        # ~ sensor readout + USB transfer latency
         if not ok:
             return None
         raw = frame.reshape(384, 256, 2)[192:, :, :]

@@ -17,6 +17,7 @@ What it does (step by step, across editor ticks so Cesium tiles can stream in):
 import json
 import math
 import os
+import random
 import sys
 import time
 import traceback
@@ -34,7 +35,7 @@ FLUID_FIRE = "/NiagaraFluids/Templates/Gas/3D/Systems/Grid3D_Gas_Fire"
 FLUID_SMOKE = "/NiagaraFluids/Templates/Gas/3D/Systems/Grid3D_Gas_Smoke"
 FIRE_CLUSTER_M = 30.0          # one fluid fire per 30 m cell of the burning area (49 cells, <= 24 burning at once)
 FIRE_SCALE = 7.0               # actor scale: template domain 2x2x4 m -> 14x14x28 m per cell
-FIRE_RES = 64                  # fluid grid cells along the longest axis (MX450 has 2 GB of VRAM)
+FIRE_RES = 48                  # fluid grid cells along the longest axis (MX450 has 2 GB of VRAM)
 FIRE_DOMAIN_CM = (200.0, 200.0, 500.0)  # template is 200x200x400: a taller domain lets the smoke rise as a plume
 FIRE_LINGER_FRAMES = 150       # keep a cell's sim alive 5 s after burn-out so its smoke dissipates naturally
 FIRE_GLOW_CD = 60000.0         # ground-glow point light per burning cell (candela at full intensity)
@@ -50,7 +51,7 @@ RUN_TAG = time.strftime("%Y%m%d_%H%M%S")
 LEVEL_PATH = ROOT_PKG + "/Maps/Mission_" + RUN_TAG
 SEQ_NAME = "MissionSequence_" + RUN_TAG
 RES = (1280, 720)
-TEMPORAL_SAMPLES = 4           # anti-aliasing + motion blur quality (render time scales with this)
+TEMPORAL_SAMPLES = 2          # anti-aliasing + motion blur quality (render time scales with this)
 EXPOSURE_EV100 = (13.0, 15.0)  # sunny-afternoon auto-exposure range
 WARMUP_FRAMES = 120            # let Cesium stream tiles before the first frame
 TILE_WAIT_TICKS = 2400         # max editor ticks to wait for tiles at each location
@@ -238,6 +239,95 @@ def fluid_material(name, fire_gain=1.0, albedo=(1.0, 1.0, 1.0), extinction=1.0):
     unreal.EditorAssetLibrary.save_asset(path)
     log(f"material {name}: fire x{fire_gain}, albedo {albedo}, extinction x{extinction}")
     return mat
+
+
+FLAME_GLOW = 15000.0    # flame card emissive (cd/m2-like; real flames are ~1e4-1e5, the daylight sky ~5e3-1e4)
+
+
+def flame_material(name="M_FlameCard", glow=FLAME_GLOW):
+    """Flame card material: unlit, additive, two-sided. Yellow-white base fading to orange-red tips, shaped by
+    a soft flame silhouette and rising, flickering turbulence noise (seeded per actor by its world position)."""
+    path = ROOT_PKG + "/FX/" + name
+    if unreal.EditorAssetLibrary.does_asset_exist(path):
+        return unreal.EditorAssetLibrary.load_asset(path)
+    mel, MP = unreal.MaterialEditingLibrary, unreal.MaterialProperty
+    mat = unreal.AssetToolsHelpers.get_asset_tools().create_asset(name, ROOT_PKG + "/FX", unreal.Material,
+                                                                  unreal.MaterialFactoryNew())
+    mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_ADDITIVE)
+    mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_UNLIT)
+    mat.set_editor_property("two_sided", True)
+    X = unreal
+    nx = [0]
+
+    def node(cls, **props):
+        nx[0] += 1
+        e = mel.create_material_expression(mat, cls, -1600 + 160 * (nx[0] % 10), 140 * (nx[0] // 10))
+        for k, v in props.items():
+            e.set_editor_property(k, v)
+        return e
+
+    def link(a, b, pin="", out=""):
+        mel.connect_material_expressions(a, out, b, pin)
+
+    uv = node(X.MaterialExpressionTextureCoordinate)
+    u = node(X.MaterialExpressionComponentMask, r=True, g=False, b=False, a=False)
+    v = node(X.MaterialExpressionComponentMask, r=False, g=True, b=False, a=False)
+    link(uv, u, ""); link(uv, v, "")
+    h = v                                     # imported card: V runs 0 at the base -> 1 at the top
+    # rising turbulence: noise at (3u, 2.5h - 1.6 t, per-actor seed)
+    tm = node(X.MaterialExpressionTime)
+    scroll = node(X.MaterialExpressionMultiply, const_b=2.8); link(tm, scroll, "A")
+    hs = node(X.MaterialExpressionMultiply, const_b=4.5); link(h, hs, "A")
+    py = node(X.MaterialExpressionSubtract); link(hs, py, "A"); link(scroll, py, "B")
+    us = node(X.MaterialExpressionMultiply, const_b=6.0); link(u, us, "A")
+    op = node(X.MaterialExpressionObjectPositionWS)
+    seed = node(X.MaterialExpressionComponentMask, r=True, g=False, b=False, a=False); link(op, seed, "")
+    seeds = node(X.MaterialExpressionMultiply, const_b=0.0137); link(seed, seeds, "A")
+    p2 = node(X.MaterialExpressionAppendVector); link(us, p2, "A"); link(py, p2, "B")
+    p3 = node(X.MaterialExpressionAppendVector); link(p2, p3, "A"); link(seeds, p3, "B")
+    nz = node(X.MaterialExpressionNoise, scale=1.0, levels=4, output_min=0.0, output_max=1.0, turbulence=True)
+    link(p3, nz, "Position")
+    # silhouette: (1 - (2u-1)^2) * (1-h)^0.8
+    x2 = node(X.MaterialExpressionMultiply, const_b=2.0); link(u, x2, "A")
+    xc = node(X.MaterialExpressionSubtract, const_b=1.0); link(x2, xc, "A")
+    xx = node(X.MaterialExpressionMultiply); link(xc, xx, "A"); link(xc, xx, "B")
+    wdt = node(X.MaterialExpressionOneMinus); link(xx, wdt, "")
+    oh = node(X.MaterialExpressionOneMinus); link(h, oh, "")
+    tap = node(X.MaterialExpressionPower, const_exponent=0.8); link(oh, tap, "Base")
+    shape = node(X.MaterialExpressionMultiply); link(wdt, shape, "A"); link(tap, shape, "B")
+    # density = saturate((shape * noise * 2.6 - 0.9 h - 0.35) * 2.5): noise cuts the card into flame tongues
+    sn = node(X.MaterialExpressionMultiply); link(shape, sn, "A"); link(nz, sn, "B")
+    s18 = node(X.MaterialExpressionMultiply, const_b=2.6); link(sn, s18, "A")
+    h6 = node(X.MaterialExpressionMultiply, const_b=0.9); link(h, h6, "A")
+    d1 = node(X.MaterialExpressionSubtract); link(s18, d1, "A"); link(h6, d1, "B")
+    d1b = node(X.MaterialExpressionSubtract, const_b=0.35); link(d1, d1b, "A")
+    d2 = node(X.MaterialExpressionMultiply, const_b=2.5); link(d1b, d2, "A")
+    dens = node(X.MaterialExpressionSaturate); link(d2, dens, "")
+    # colour: deep orange-red (thin, cooler) -> yellow-white (dense core)
+    c_out = node(X.MaterialExpressionConstant3Vector, constant=unreal.LinearColor(1.0, 0.09, 0.005, 1))
+    c_in = node(X.MaterialExpressionConstant3Vector, constant=unreal.LinearColor(1.0, 0.34, 0.05, 1))
+    col = node(X.MaterialExpressionLinearInterpolate); link(c_out, col, "A"); link(c_in, col, "B"); link(dens, col, "Alpha")
+    lum = node(X.MaterialExpressionMultiply); link(col, lum, "A"); link(dens, lum, "B")
+    gp = node(X.MaterialExpressionScalarParameter, parameter_name="FlameGlow", default_value=glow)
+    em = node(X.MaterialExpressionMultiply); link(lum, em, "A"); link(gp, em, "B")
+    mel.connect_material_property(em, "", MP.MP_EMISSIVE_COLOR)
+    mel.recompile_material(mat)
+    unreal.EditorAssetLibrary.save_asset(path)
+    log(f"material {name}: flame cards, glow {glow}")
+    return mat
+
+
+def flame_instance(base, name, glow):
+    path = ROOT_PKG + "/FX/" + name
+    if unreal.EditorAssetLibrary.does_asset_exist(path):
+        mi = unreal.EditorAssetLibrary.load_asset(path)
+    else:
+        mi = unreal.AssetToolsHelpers.get_asset_tools().create_asset(name, ROOT_PKG + "/FX", unreal.MaterialInstanceConstant,
+                                                                     unreal.MaterialInstanceConstantFactoryNew())
+    unreal.MaterialEditingLibrary.set_material_instance_parent(mi, base)
+    unreal.MaterialEditingLibrary.set_material_instance_scalar_parameter_value(mi, "FlameGlow", glow)
+    unreal.EditorAssetLibrary.save_asset(path)
+    return mi
 
 
 def override_volume_material(nc, mat, label=""):
@@ -719,6 +809,69 @@ class Job:
                 self.material_swaps.append((nc, self.fire_material, "SmokePlume"))
             self.niagara_lifetime(nc, max(f0, first), f1, "SmokePlume")
 
+    def import_flame_mesh(self):
+        dest = ROOT_PKG + "/FlameCard"
+        meshes = self.import_glb(os.path.join(HERE, "assets", "flame_bunch.glb"), dest)
+        if not meshes:
+            raise RuntimeError("flame_bunch.glb import failed (run tools/make_flame_mesh.py)")
+        return meshes[0]
+
+    def build_flame_cards(self, seq, f0, f1, to_ue, mat):
+        """Visible flames along the burning front: a flame card bunch per fire-model emitter (12 m bin of burning
+        cells), shown while it burns, sized from its intensity (flame length ~1.5-6 m: surface fire with torching)."""
+        mesh = self.import_flame_mesh()
+        n = 0
+        rng = random.Random(7)
+        # under the 3D canopy a ground-level flame card is hidden by the crowns: in forest bins the visible
+        # flames are in the crowns (torching), so lift them to crown height and make them taller
+        canopy = set()
+        tpath = os.path.join(os.environ.get("FIRESIM_UE_WORLD", ""), "trees.json")
+        if os.path.exists(tpath):
+            for t in json.load(open(tpath)):
+                canopy.add((math.floor(t[0] / 8), math.floor(t[1] / 8)))
+        for i, em in enumerate(self.M["emitters"]):
+            keys = [k for k in em["keys"]]
+            if not any(k[1] > 0 for k in keys):
+                continue
+            on = [k for k in keys if k[1] > 0]
+            if on[0][0] >= f1 or keys[-1][0] < f0 and keys[-1][1] <= 0:
+                continue
+            crown = (math.floor(em["e"] / 8), math.floor(em["n"] / 8)) in canopy
+            z0 = em["z"] + (FIRE_CANOPY_LIFT_CM if crown else -20)
+            a = spawn(unreal.StaticMeshActor, to_ue(em["e"], em["n"], z0), (0, rng.uniform(0, 360), 0),
+                      label=f"Flames_{i:03d}")
+            smc = a.static_mesh_component
+            smc.set_static_mesh(mesh)
+            smc.set_material(0, mat)
+            smc.set_editor_property("mobility", unreal.ComponentMobility.MOVABLE)
+            smc.set_editor_property("cast_shadow", False)
+            a.set_actor_enable_collision(False)
+            b = seq.add_possessable(a)
+            tr = add_track(b, unreal.MovieScene3DTransformTrack).add_section()
+            tr.set_range(f0, f1)
+            ch = channels(tr)
+            vis = add_track(b, unreal.MovieSceneVisibilityTrack)
+            vis.set_property_name_and_path("bHiddenInGame", "bHiddenInGame")
+            vs = vis.add_section()
+            vs.set_range(f0, f1)
+            vch = channels(vs)[0]
+            loc = to_ue(em["e"], em["n"], z0)
+            yaw = rng.uniform(0, 360)
+            key(vch, f0, True)
+            for fk, inten, size in keys:
+                fk = max(f0, min(f1, fk))
+                lit = inten > 0
+                key(vch, fk, not lit)
+                if lit:
+                    L = 1.5 + 4.5 * min(1.0, inten)                 # flame length (m): surface fire + torching trees
+                    w = max(2.0, min(8.0, 0.8 * size))               # width of the flaming strip in this bin (m)
+                    if crown:
+                        L, w = L * 1.8, w * 1.3                      # torching crowns: 3-11 m flames above the trees
+                    for c, v in zip(ch[:9], (*loc, 0.0, 0.0, yaw, w, w, L)):
+                        key(c, fk, v, constant=True)
+            n += 1
+        log(f"flames: {n} flame-card bunches along the burning front")
+
     def build_fxlab(self, seq):
         """Look-development render: fire / smoke variants side by side, seen from drone distance then close up."""
         n = 150
@@ -727,19 +880,30 @@ class Job:
         zg = self.z_home
         fire, smoke = load_fx(FLUID_FIRE), load_fx(FLUID_SMOKE)
         log(f"fxlab: fire={fire is not None} smoke={smoke is not None}")
-        light = {"DirectionalLight1": self.sun, "ResolutionMaxAxis": 128}
-        smoke_albedo = (0.42, 0.38, 0.34)
-        variants = [  # label, system, y (cm), actor scale, material (None = template default)
-            ("F1_Fire_x100", fire, -4000, 6.0, fluid_material("M_Fire_f100_a42", 100.0, smoke_albedo, 1.5)),
-            ("F2_Fire_x1000", fire, 0, 6.0, fluid_material("M_Fire_f1000_a42", 1000.0, smoke_albedo, 1.5)),
-            ("F3_Fire_default", fire, 4000, 6.0, None),
-            ("S1_Smoke_dark", smoke, 9000, 6.0, fluid_material("M_Smoke_a42", 1.0, smoke_albedo, 1.5)),
+        light = {"DirectionalLight1": self.sun, "ResolutionMaxAxis": FIRE_RES, "WorldSpaceSize": FIRE_DOMAIN_CM}
+        base = flame_material()
+        mesh = self.import_flame_mesh()
+        variants = [  # label, system, y (cm), fluid actor scale, flame glow (None = no flame cards)
+            ("F1_glow6k", fire, -4000, 4.0, 6000.0),
+            ("F2_glow15k", fire, 0, 4.0, 15000.0),
+            ("F3_glow40k", fire, 4000, 4.0, 40000.0),
+            ("S1_cards_only", None, 9000, 0.0, 15000.0),
         ]
-        for label, system, y, scale, mat in variants:
-            a, nc = spawn_fx(system, (0, y, zg), label, scale=scale, params=light)
-            if mat:
-                self.material_swaps.append((nc, mat, label))
-            log(f"{label}: {fx_info(nc)}")
+        rng = random.Random(3)
+        for label, system, y, scale, glow in variants:
+            if system is not None:
+                a, nc = spawn_fx(system, (0, y, zg), label, scale=scale, params=light)
+                log(f"{label}: {fx_info(nc)}")
+            if glow:
+                mi = flame_instance(base, f"MI_Flame_{int(glow)}", glow)
+                for k in range(7):     # a short burning front line, flames 1.5-2.5 m
+                    fa = spawn(unreal.StaticMeshActor, (rng.uniform(-150, 150), y - 1200 + 400 * k, zg - 20),
+                               (0, rng.uniform(0, 360), 0), label=f"{label}_flame{k}")
+                    fa.static_mesh_component.set_static_mesh(mesh)
+                    fa.static_mesh_component.set_material(0, mi)
+                    fa.static_mesh_component.set_editor_property("cast_shadow", False)
+                    w, L = rng.uniform(3, 5), rng.uniform(1.5, 2.5)
+                    fa.set_actor_scale3d(unreal.Vector(w, w, L))
         cam = spawn(unreal.CineCameraActor, label="LabCamera")
         cc = cam.get_cine_camera_component()
         fs = cc.get_editor_property("focus_settings")
@@ -894,6 +1058,7 @@ class Job:
         if fire_ps is None:
             log("Starter Content not found (UE 5.8 has none): volumetric NiagaraFluids fire")
             self.build_fire_fluids(seq, f0, f1, to_ue)
+            self.build_flame_cards(seq, f0, f1, to_ue, flame_instance(flame_material(), "MI_Flame_Mission", FLAME_GLOW))
         for k, em in enumerate(M["emitters"] if fire_ps else []):
             if not em["keys"] or max(kk[1] for kk in em["keys"]) <= 0:
                 continue

@@ -3,7 +3,7 @@
 The flight, fire physics, thermal analysis and report all come from the normal simulation
 (ArduPilot SITL + RPi5 brain). Unreal re-renders the recorded mission offline, in the real place, with
 Lumen lighting and volumetric (NiagaraFluids) fire and smoke. Because it renders offline, it works on a
-laptop GPU (MX450); it just takes several hours.
+laptop GPU (MX450); the full mission takes about 2 hours (~2 s per frame).
 
 The place comes from one of two sources:
 * **With a Cesium ion token** (config.json): Google Photorealistic 3D Tiles via Cesium for Unreal.
@@ -14,7 +14,11 @@ The place comes from one of two sources:
 Fire: UE 5.8 ships no Starter Content, so each 30 m cell of the burning area gets a NiagaraFluids
 `Grid3D_Gas_Fire` sim, switched on at the cell's first ignition and off after its burn-out by a Niagara
 track in the Level Sequence, plus an orange ground-glow light. `unreal/setup_fluid_material.py` and a
-CoreRedirect in `DefaultEngine.ini` give the sims brighter flames (readable in sunlight) and darker smoke.
+CoreRedirect in `DefaultEngine.ini` give the sims their flame/smoke look. The flames themselves are
+flame cards along the burning front (`unreal/assets/flame_bunch.glb`, made by `tools/make_flame_mesh.py`):
+one bunch per fire-model emitter, shown while it burns, with flame length from the fire's intensity
+(1.5–6 m; ×1.8 and lifted into the crowns in forest, where torching trees carry the visible flame). They use
+an unlit additive material with scrolling noise, built by `flame_material()` in `fire_recon_ue.py`.
 The project needs Lumen + Mesh Distance Fields (`r.GenerateMeshDistanceFields=True`); without distance
 fields the fluid templates fail to compile and render nothing.
 

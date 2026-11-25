@@ -5,10 +5,12 @@ Same code for simulation (tcp:127.0.0.1:5760 -> ArduPilot SITL) and real hardwar
 """
 from __future__ import annotations
 
+import bisect
 import math
 import os
 import threading
 import time
+from collections import deque
 
 os.environ.setdefault("MAVLINK20", "1")
 from pymavlink import mavutil  # noqa: E402
@@ -26,6 +28,30 @@ class FlightController:
                       gps_fix=0, sats=0, home=None, ekf_ok=False, landed_state=0)
         self.texts = []
         self._ack = {}
+        self.hist = deque(maxlen=400)   # (time, lat, lon, rel_alt, roll, pitch, yaw) for frame-time interpolation
+
+    def pose_at(self, t):
+        """Vehicle pose interpolated at time t (camera frame timestamp): drone attitude changes fast in gusts, so
+        pairing a frame with the latest telemetry instead would throw ground points metres off."""
+        h = list(self.hist)
+        if len(h) < 2 or t is None:
+            return dict(self.t)
+        ts = [x[0] for x in h]
+        i = bisect.bisect_left(ts, t)
+        if i <= 0 or i >= len(h):
+            a = h[0] if i <= 0 else h[-1]
+            if abs(a[0] - t) > 0.5:
+                return dict(self.t)
+            vals = a[1:]
+        else:
+            a, b = h[i - 1], h[i]
+            w = (t - a[0]) / max(b[0] - a[0], 1e-6)
+            vals = [a[k] + w * (b[k] - a[k]) for k in range(1, 6)]
+            dy = (b[6] - a[6] + 180) % 360 - 180
+            vals.append((a[6] + w * dy) % 360)
+        out = dict(self.t)
+        out.update(lat=vals[0], lon=vals[1], rel_alt=vals[2], roll=vals[3], pitch=vals[4], yaw=vals[5])
+        return out
 
     # ---------------------------------------------------------------- link
     def connect(self, timeout=120):
@@ -43,7 +69,7 @@ class FlightController:
         else:
             raise TimeoutError("flight controller not found")
         self.log(f"FC connected: sys {self.m.target_system} ({self.url})")
-        for stream, hz in ((M.MAV_DATA_STREAM_POSITION, 10), (M.MAV_DATA_STREAM_EXTRA1, 20),
+        for stream, hz in ((M.MAV_DATA_STREAM_POSITION, 20), (M.MAV_DATA_STREAM_EXTRA1, 20),
                            (M.MAV_DATA_STREAM_EXTRA2, 10), (M.MAV_DATA_STREAM_EXTENDED_STATUS, 4),
                            (M.MAV_DATA_STREAM_EXTRA3, 2)):
             self.m.mav.request_data_stream_send(self.m.target_system, self.m.target_component, stream, hz, 1)
@@ -68,6 +94,8 @@ class FlightController:
             elif t == "ATTITUDE":
                 s["roll"], s["pitch"] = math.degrees(msg.roll), math.degrees(msg.pitch)
                 s["yaw"] = math.degrees(msg.yaw) % 360
+                if s["lat"]:
+                    self.hist.append((time.time(), s["lat"], s["lon"], s["rel_alt"], s["roll"], s["pitch"], s["yaw"]))
             elif t == "VFR_HUD":
                 s["gs"] = msg.groundspeed
             elif t == "SYS_STATUS":
